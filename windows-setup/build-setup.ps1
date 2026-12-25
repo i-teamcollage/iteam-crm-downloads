@@ -29,10 +29,11 @@ try {
     $rel = $f.FullName.Substring($app.Length + 1).Replace('\', '/')
     [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, $f.FullName, $rel, 'Optimal')
   }
-  [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path $here 'uninstall.ps1'), 'uninstall.ps1', 'Optimal')
+  # From 0.5.2 the app folder brings its own uninstaller.
+  if (-not (Test-Path (Join-Path $app 'uninstall.ps1'))) { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($z, (Join-Path $here 'uninstall.ps1'), 'uninstall.ps1', 'Optimal') }
   $z.Dispose()
   $outPath = [IO.Path]::GetFullPath($Out)
-  & $csc /nologo /target:winexe /optimize+ /platform:anycpu "/out:$outPath" "/win32icon:$(Join-Path $here 'icon.ico')" `
+  & $csc /nologo /target:winexe /optimize+ /platform:x64 "/out:$outPath" "/win32icon:$(Join-Path $here 'icon.ico')" `
     "/resource:$(Join-Path $work 'app.zip'),app.zip" /r:System.IO.Compression.dll /r:System.IO.Compression.FileSystem.dll `
     /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:Microsoft.CSharp.dll /r:System.Core.dll (Join-Path $work 'Setup.cs')
   if ($LASTEXITCODE -ne 0) { throw "csc failed ($LASTEXITCODE)" }

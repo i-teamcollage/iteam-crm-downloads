@@ -1,13 +1,11 @@
 // I-Team CRM single-file Windows installer.
 // Installs for the current Windows user (no admin rights): unpacks the app
 // carried inside this .exe to %LOCALAPPDATA%\Programs\I-Team CRM, adds Desktop
-// and Start menu shortcuts, registers it in Settings > Apps and the
-// iteamcrm:// link handler, then opens it. Run with /S for a silent install.
-//
-// Written on Dorsa's Windows PC (13 Nov 2026) and built there with the .NET
-// Framework compiler that ships with Windows (no NSIS). @VERSION@ is filled
-// in by build-setup.ps1. Same install folder as install.ps1, so the app's
-// own signed updater works on top of either.
+// and Start menu shortcuts, registers it in Settings > Apps, then opens it.
+//   /S                 silent install
+//   /unpack <folder>   only unpacks the app into that folder (for checks)
+// The new version is unpacked next to the old one and swapped in at the end, so
+// a full disk or a broken download never leaves the computer without the app.
 using System;
 using System.Diagnostics;
 using System.Drawing;
@@ -41,8 +39,14 @@ static class Setup
     [STAThread]
     static int Main(string[] args)
     {
-        bool silent = Array.Exists(args, a => a.Equals("/S", StringComparison.OrdinalIgnoreCase));
-        if (silent)
+        int only = Array.FindIndex(args, a => a.Equals("/unpack", StringComparison.OrdinalIgnoreCase));
+        if (only >= 0)
+        {
+            if (only + 1 >= args.Length) return 2;
+            try { Unpack(Path.GetFullPath(args[only + 1]), (p, s) => { }); return 0; }
+            catch (Exception e) { Console.Error.WriteLine(e); return 1; }
+        }
+        if (Array.Exists(args, a => a.Equals("/S", StringComparison.OrdinalIgnoreCase)))
         {
             try { Install(null); Launch(); return 0; }
             catch (Exception e) { Console.Error.WriteLine(e); return 1; }
@@ -52,40 +56,48 @@ static class Setup
         return 0;
     }
 
-    public static void Install(Action<int, string> progress)
+    // Closes everything that runs from the app's own folder: the app and the assistant's helpers.
+    static void CloseApp(string target)
     {
-        Action<int, string> report = progress ?? ((p, s) => { });
-        string target = Target;
-
-        report(0, "Closing I-Team CRM if it is open...");
-        foreach (Process p in Process.GetProcessesByName(AppName))
+        string root = target + Path.DirectorySeparatorChar;
+        foreach (Process p in Process.GetProcesses())
         {
-            try { p.Kill(); p.WaitForExit(5000); } catch { }
+            try { if (p.MainModule.FileName.StartsWith(root, StringComparison.OrdinalIgnoreCase)) { p.Kill(); p.WaitForExit(5000); } }
+            catch { /* a process of Windows or of someone else */ }
+            finally { p.Dispose(); }
         }
-        Thread.Sleep(500);
+    }
 
-        // Sign-in and settings live in %APPDATA%\I-Team CRM and are kept.
-        if (Directory.Exists(target))
+    static void Retry(Action todo)
+    {
+        for (int attempt = 0; ; attempt++)
         {
-            for (int attempt = 0; ; attempt++)
-            {
-                try { Directory.Delete(target, true); break; }
-                catch { if (attempt >= 10) throw; Thread.Sleep(500); }
-            }
+            try { todo(); return; }
+            catch (Exception) { if (attempt >= 20) throw; Thread.Sleep(500); }
         }
-        Directory.CreateDirectory(target);
+    }
 
-        string root = Path.GetFullPath(target) + Path.DirectorySeparatorChar;
+    static void Unpack(string target, Action<int, string> report)
+    {
+        target = target.TrimEnd(Path.DirectorySeparatorChar);
+        string fresh = target + ".new", old = target + ".previous";
+        if (Directory.Exists(fresh)) Retry(() => Directory.Delete(fresh, true));
+
+        report(0, "Copying files...");
+        string root = fresh + Path.DirectorySeparatorChar;
         using (Stream payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("app.zip"))
         using (ZipArchive zip = new ZipArchive(payload, ZipArchiveMode.Read))
         {
             long total = 0, done = 0;
             foreach (ZipArchiveEntry e in zip.Entries) total += e.Length;
+            long free = new DriveInfo(Path.GetPathRoot(target)).AvailableFreeSpace;
+            if (free < total + 200L * 1024 * 1024) throw new IOException("There is not enough free space on this disk. The app needs " + ((total >> 20) + 200) + " MB.");
+            Directory.CreateDirectory(fresh);
             byte[] buf = new byte[1 << 20];
             foreach (ZipArchiveEntry e in zip.Entries)
             {
                 string rel = e.FullName.Replace('/', Path.DirectorySeparatorChar);
-                string dest = Path.GetFullPath(Path.Combine(target, rel));
+                string dest = Path.GetFullPath(Path.Combine(fresh, rel));
                 if (!dest.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue;
                 if (rel.EndsWith(Path.DirectorySeparatorChar.ToString())) { Directory.CreateDirectory(dest); continue; }
                 Directory.CreateDirectory(Path.GetDirectoryName(dest));
@@ -97,11 +109,31 @@ static class Setup
                     {
                         dst.Write(buf, 0, n);
                         done += n;
-                        report((int)(done * 95 / Math.Max(1, total)), "Copying files...");
+                        report((int)(done * 90 / Math.Max(1, total)), "Copying files...");
                     }
                 }
             }
         }
+        if (!File.Exists(Path.Combine(fresh, ExeName))) throw new IOException("The installer is damaged. Please download it again.");
+
+        report(92, "Closing I-Team CRM if it is open...");
+        CloseApp(target);
+        // Sign-in and settings live in %APPDATA%\I-Team CRM, the AI model in %LOCALAPPDATA%\I-Team CRM: both are kept.
+        if (Directory.Exists(target))
+        {
+            if (Directory.Exists(old)) Retry(() => Directory.Delete(old, true));
+            Retry(() => Directory.Move(target, old));
+        }
+        try { Retry(() => Directory.Move(fresh, target)); }
+        catch { if (!Directory.Exists(target) && Directory.Exists(old)) Directory.Move(old, target); throw; }
+        try { if (Directory.Exists(old)) Directory.Delete(old, true); } catch { /* the next install or update removes it */ }
+    }
+
+    public static void Install(Action<int, string> progress)
+    {
+        Action<int, string> report = progress ?? ((p, s) => { });
+        string target = Target;
+        Unpack(target, report);
 
         report(96, "Creating shortcuts...");
         string exe = Path.Combine(target, ExeName);
@@ -169,43 +201,48 @@ class SetupForm : Form
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(460, 190);
+        ClientSize = new Size(460, 210);
 
         Label title = new Label { Text = "Install I-Team CRM " + Setup.Version, Font = new Font("Segoe UI", 14f, FontStyle.Bold), Location = new Point(20, 16), AutoSize = true };
-        status.Text = "Installs for your Windows user only. No admin rights needed.\nA shortcut is added to your Desktop and Start menu.";
+        status.Text = "Installs for your Windows user only. No admin rights needed.\nThe assistant is optional: it downloads its AI model (2.6 GB) once, when you turn it on.";
         status.Location = new Point(22, 56);
-        status.Size = new Size(420, 44);
-        bar.Location = new Point(22, 106);
+        status.Size = new Size(420, 62);
+        bar.Location = new Point(22, 126);
         bar.Size = new Size(416, 18);
         bar.Visible = false;
         go.Text = "Install";
         go.Size = new Size(100, 30);
-        go.Location = new Point(232, 144);
+        go.Location = new Point(232, 164);
         go.Click += delegate { Start(); };
         cancel.Text = "Cancel";
         cancel.Size = new Size(100, 30);
-        cancel.Location = new Point(338, 144);
+        cancel.Location = new Point(338, 164);
         cancel.Click += delegate { Close(); };
         AcceptButton = go;
         Controls.AddRange(new Control[] { title, status, bar, go, cancel });
     }
+
+    bool working;
 
     void Start()
     {
         go.Enabled = false;
         cancel.Enabled = false;
         bar.Visible = true;
+        working = true;
         Thread t = new Thread(() =>
         {
             try
             {
-                Setup.Install((p, s) => BeginInvoke((Action)(() => { bar.Value = p; status.Text = s; })));
-                BeginInvoke((Action)(() => { Setup.Launch(); Close(); }));
+                int last = -1; string said = null;
+                Setup.Install((p, s) => { if (p == last && s == said) return; last = p; said = s; BeginInvoke((Action)(() => { bar.Value = p; status.Text = s; })); });
+                BeginInvoke((Action)(() => { working = false; Setup.Launch(); Close(); }));
             }
             catch (Exception e)
             {
                 BeginInvoke((Action)(() =>
                 {
+                    working = false;
                     MessageBox.Show(this, "The install did not finish:\n\n" + e.Message + "\n\nPlease send a screenshot of this to contact@iteamcollage.com", Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
                     Close();
                 }));
@@ -218,7 +255,7 @@ class SetupForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
-        if (!cancel.Enabled && bar.Visible && bar.Value < 100) e.Cancel = true;
+        if (working) e.Cancel = true;
         base.OnFormClosing(e);
     }
 }
